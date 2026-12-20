@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <title>BI + NLP Sales Dashboard</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; background: #f8fafc; color: #0f172a; }
+    .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 16px 0; }
+    .card { background: #fff; padding: 16px; border-radius: 10px; border: 1px solid #e2e8f0; }
+    .alert-card { background: #fffbeb; border-color: #f59e0b; color: #78350f; margin-bottom: 12px; }
+    .charts { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+    .toolbar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    select, input, button { padding: 8px 12px; border-radius: 8px; border: 1px solid #cbd5e1; }
+    button { cursor: pointer; background: #fff; }
+    .chips { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip { background: #f1f5f9; font-size: 13px; }
+    .file-row { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; }
+    .muted { font-size: 12px; color: #64748b; }
+  </style>
+</head>
+<body>
+  <h2>Sales & Profit BI Dashboard</h2>
+
+  <div class="card" style="margin-bottom: 12px;">
+    <div class="toolbar">
+      <label>Region: <select id="regionSelect"></select></label>
+      <label style="font-weight: 600;">
+        <input type="checkbox" id="allFilesCheckbox" checked onchange="toggleAllFiles(this.checked)" />
+        Tampilkan semua file
+      </label>
+      <div id="fileCheckboxes" class="toolbar"></div>
+      <button type="button" onclick="applyFileSelection()">Terapkan Pilihan File</button>
+    </div>
+    <div id="activeFilesInfo" class="muted" style="margin-top: 8px;">Memuat cakupan file...</div>
+  </div>
+
+  <div id="dataAlertBox" class="card alert-card" style="display: none;">
+    <strong style="color: #92400e;">Peringatan Pembacaan Data</strong>
+    <ul id="dataAlertList" style="margin: 6px 0 0; padding-left: 18px; font-size: 13px;"></ul>
+  </div>
+
+  <div class="grid">
+    <div class="card"><div>Total Sales</div><h3 id="sales">-</h3></div>
+    <div class="card"><div>Total Profit</div><h3 id="profit">-</h3></div>
+    <div class="card"><div>Profit Margin</div><h3 id="margin">-</h3></div>
+    <div class="card"><div>Total Rows</div><h3 id="orders">-</h3></div>
+  </div>
+
+  <div class="charts">
+    <div class="card"><canvas id="trendChart"></canvas></div>
+    <div class="card"><canvas id="catChart"></canvas></div>
+  </div>
+
+  <div class="card" style="margin-top: 16px;">
+    <h3>Tanya Arti Kolom (Grounded LLM + Fallback TF-IDF)</h3>
+    <div style="display: flex; gap: 8px;">
+      <input
+        id="nlpInput"
+        type="text"
+        placeholder="Contoh: kenapa profit bisa minus? atau region isinya apa saja?"
+        style="flex: 1;"
+      />
+      <button type="button" onclick="askColumnLLM()">Tanya</button>
+    </div>
+    <p id="nlpMeta" class="muted" style="margin: 10px 0 4px;"></p>
+    <p id="nlpAnswer" style="margin: 0; color: #0f172a;"></p>
+    <div id="followupChips" class="chips"></div>
+  </div>
+
+  <div class="card" style="margin-top: 16px;">
+    <h3>Kelola File Dataset (.csv)</h3>
+    <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 12px;">
+      <input id="csvFileInput" type="file" accept=".csv" />
+      <button type="button" onclick="uploadDataset()">Tambah / Upload CSV</button>
+    </div>
+    <div id="datasetStatus" class="muted" style="margin-bottom: 8px; font-size: 13px;">Memuat status...</div>
+    <ul id="datasetList" style="margin: 0; padding-left: 18px;"></ul>
+  </div>
+
+  <script>
+    let trendChart, catChart;
+    let selectedFilesState = []; // kosong = semua file
+
+    async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(url, { ...options, signal: controller.signal });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.detail || `HTTP ${res.status}`);
+        }
+        return data;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    function renderDiagnostics(diagnostics, extraError = null) {
+      const box = document.getElementById("dataAlertBox");
+      const list = document.getElementById("dataAlertList");
+      if (!box || !list) return;
+
+      const items = [];
+      if (extraError) {
+        items.push(extraError);
+      }
+      (diagnostics || []).forEach((d) => {
+        if (!d.ok || (d.issues && d.issues.length > 0)) {
+          const reasons = (d.issues && d.issues.length) ? d.issues.join("; ") : "Format tidak sesuai.";
+          const cols = (d.raw_columns && d.raw_columns.length) ? ` [kolom: ${d.raw_columns.join(", ")}]` : "";
+          items.push(`${d.file} (${d.rows} baris): ${reasons}${cols}`);
+        }
+      });
+
+      list.innerHTML = "";
+      if (items.length === 0) {
+        box.style.display = "none";
+        return;
+      }
+
+      items.forEach((msg) => {
+        const li = document.createElement("li");
+        li.textContent = msg;
+        list.appendChild(li);
+      });
+      box.style.display = "block";
+    }
+
+    function getSelectedFilesPayload() {
+      const allChecked = document.getElementById("allFilesCheckbox")?.checked ?? true;
+      if (allChecked || selectedFilesState.length === 0) return null;
+      return selectedFilesState;
+    }
+
+    function getSelectedFilesQuery() {
+      const payload = getSelectedFilesPayload();
+      if (!payload) return "";
+      return "&files=" + encodeURIComponent(payload.join(","));
+    }
+
+    function toggleAllFiles(checked) {
+      const boxes = document.querySelectorAll("#fileCheckboxes input[type='checkbox']");
+      boxes.forEach((cb) => {
+        cb.disabled = checked;
+        if (checked) cb.checked = false;
+      });
+      if (checked) selectedFilesState = [];
+    }
+
+    function renderFileCheckboxes(files, activeSelected, isAllMode) {
+      const allCb = document.getElementById("allFilesCheckbox");
+      const container = document.getElementById("fileCheckboxes");
+      if (!allCb || !container) return;
+
+      allCb.checked = isAllMode;
+      container.innerHTML = "";
+
+      files.forEach((name) => {
+        const label = document.createElement("label");
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.value = name;
+        cb.disabled = isAllMode;
+        cb.checked = !isAllMode && activeSelected.includes(name);
+        label.appendChild(cb);
+        label.append(" " + name);
+        container.appendChild(label);
+      });
+    }
+
+    async function applyFileSelection() {
+      const allCb = document.getElementById("allFilesCheckbox");
+      const statusEl = document.getElementById("datasetStatus");
+      if (allCb.checked) {
+        selectedFilesState = [];
+      } else {
+        const checked = Array.from(document.querySelectorAll("#fileCheckboxes input[type='checkbox']:checked"))
+          .map((cb) => cb.value);
+        if (checked.length === 0) {
+          if (statusEl) statusEl.textContent = "Pilih minimal 1 file atau centang 'Tampilkan semua file'.";
+          return;
+        }
+        selectedFilesState = checked;
+      }
+      await loadBI("ALL");
+    }
+
+    async function loadBI(region = "ALL") {
+      const statusEl = document.getElementById("datasetStatus");
+      const infoEl = document.getElementById("activeFilesInfo");
+      try {
+        const json = await fetchWithTimeout(
+          `/api/bi-summary?region=${encodeURIComponent(region)}${getSelectedFilesQuery()}`
+        );
+
+        const sel = document.getElementById("regionSelect");
+        const currentValue = sel.value || region;
+        sel.innerHTML = "";
+        (json.regions || ["ALL"]).forEach((r) => {
+          const opt = document.createElement("option");
+          opt.value = r;
+          opt.textContent = r;
+          sel.appendChild(opt);
+        });
+        sel.value = (json.regions || ["ALL"]).includes(currentValue) ? currentValue : "ALL";
+        sel.onchange = () => loadBI(sel.value);
+
+        const isAll = json.mode_files === "ALL";
+        const shownFiles = json.selected_files || [];
+        renderFileCheckboxes(json.available_files || [], shownFiles, isAll);
+        if (infoEl) {
+          infoEl.textContent = isAll
+            ? `Mode: SEMUA FILE (${shownFiles.join(", ") || "default"})`
+            : `Mode: SEBAGIAN FILE (${shownFiles.join(", ")})`;
+        }
+
+        document.getElementById("sales").textContent = "$" + Number(json.kpis.total_sales).toLocaleString();
+        document.getElementById("profit").textContent = "$" + Number(json.kpis.total_profit).toLocaleString();
+        document.getElementById("margin").textContent = json.kpis.profit_margin_pct + "%";
+        document.getElementById("orders").textContent = Number(json.kpis.orders_count).toLocaleString();
+
+        trendChart?.destroy();
+        catChart?.destroy();
+
+        trendChart = new Chart(document.getElementById("trendChart"), {
+          type: "line",
+          data: {
+            labels: (json.trend || []).map((x) => x.YearMonth),
+            datasets: [{ label: "Monthly Sales", data: (json.trend || []).map((x) => x.Sales), tension: 0.25 }],
+          },
+        });
+
+        catChart = new Chart(document.getElementById("catChart"), {
+          type: "bar",
+          data: {
+            labels: (json.by_category || []).map((x) => x.Category),
+            datasets: [{ label: "Sales", data: (json.by_category || []).map((x) => x.Sales) }],
+          },
+        });
+
+        renderDiagnostics(json.diagnostics || []);
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `Gagal memuat data BI: ${err.message}`;
+        renderDiagnostics([], `Koneksi/API /api/bi-summary gagal: ${err.message}`);
+      }
+    }
+
+    async function askColumnLLM(customQuestion = null) {
+      const input = document.getElementById("nlpInput");
+      const question = (customQuestion ?? input.value).trim();
+      if (customQuestion) input.value = customQuestion;
+
+      const region = document.getElementById("regionSelect").value || "ALL";
+      const filesPayload = getSelectedFilesPayload();
+
+      try {
+        const data = await fetchWithTimeout("/api/ask-column-llm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question, region, files: filesPayload }),
+        }, 15000);
+
+        const cols = (data.referenced_columns || []).join(", ") || "Umum";
+        document.getElementById("nlpMeta").textContent = `mode: ${data.mode} | kolom: ${cols}`;
+        document.getElementById("nlpAnswer").textContent = data.short_answer;
+
+        const box = document.getElementById("followupChips");
+        box.innerHTML = "";
+        (data.suggested_followups || []).forEach((q) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "chip";
+          btn.textContent = q;
+          btn.onclick = () => askColumnLLM(q);
+          box.appendChild(btn);
+        });
+      } catch (err) {
+        document.getElementById("nlpMeta").textContent = "mode: error";
+        document.getElementById("nlpAnswer").textContent = `Gagal memproses pertanyaan: ${err.message}`;
+      }
+    }
+
+    async function loadDatasets() {
+      const statusEl = document.getElementById("datasetStatus");
+      const list = document.getElementById("datasetList");
+      try {
+        const data = await fetchWithTimeout("/api/datasets");
+        list.innerHTML = "";
+
+        (data.files || []).forEach((name) => {
+          const li = document.createElement("li");
+          li.className = "file-row";
+          const isActive = name === data.active_file;
+
+          const label = document.createElement("span");
+          label.textContent = name + (isActive ? " (aktif)" : "");
+          li.appendChild(label);
+
+          if (!isActive) {
+            const useBtn = document.createElement("button");
+            useBtn.type = "button";
+            useBtn.textContent = "Pakai";
+            useBtn.onclick = () => activateDataset(name);
+            li.appendChild(useBtn);
+          }
+
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.textContent = "Hapus";
+          delBtn.onclick = () => deleteDataset(name);
+          li.appendChild(delBtn);
+
+          list.appendChild(li);
+        });
+
+        if (statusEl && data.active_file) {
+          statusEl.textContent = `Dataset aktif: ${data.active_file}`;
+        }
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `Gagal memuat daftar dataset: ${err.message}`;
+      }
+    }
+
+    async function uploadDataset() {
+      const input = document.getElementById("csvFileInput");
+      const statusEl = document.getElementById("datasetStatus");
+      if (!input.files.length) return;
+
+      const formData = new FormData();
+      formData.append("file", input.files[0]);
+
+      try {
+        const data = await fetchWithTimeout("/api/datasets/upload?activate=true", {
+          method: "POST",
+          body: formData,
+        }, 20000);
+        const issues = data.diagnostics?.issues || [];
+        statusEl.textContent = issues.length
+          ? `Upload ${data.filename} selesai dengan catatan: ${issues.join("; ")}`
+          : `Berhasil upload: ${data.filename}`;
+        input.value = "";
+        selectedFilesState = [];
+        await loadDatasets();
+        await loadBI("ALL");
+      } catch (err) {
+        statusEl.textContent = `Gagal upload: ${err.message}`;
+      }
+    }
+
+    async function activateDataset(name) {
+      const statusEl = document.getElementById("datasetStatus");
+      try {
+        const data = await fetchWithTimeout(`/api/datasets/${encodeURIComponent(name)}/activate`, {
+          method: "POST",
+        });
+        statusEl.textContent = `Dataset aktif: ${data.active_file}`;
+        await loadDatasets();
+        await loadBI("ALL");
+      } catch (err) {
+        statusEl.textContent = `Gagal mengaktifkan dataset: ${err.message}`;
+      }
+    }
+
+    async function deleteDataset(name) {
+      if (!confirm(`Hapus file ${name}?`)) return;
+      const statusEl = document.getElementById("datasetStatus");
+      try {
+        const data = await fetchWithTimeout(`/api/datasets/${encodeURIComponent(name)}`, {
+          method: "DELETE",
+        });
+        selectedFilesState = selectedFilesState.filter((f) => f !== name);
+        statusEl.textContent = `Terhapus: ${data.deleted} (aktif: ${data.active_file})`;
+        await loadDatasets();
+        await loadBI("ALL");
+      } catch (err) {
+        statusEl.textContent = `Gagal menghapus: ${err.message}`;
+      }
+    }
+
+    loadBI();
+    loadDatasets();
+  </script>
+</body>
+</html>

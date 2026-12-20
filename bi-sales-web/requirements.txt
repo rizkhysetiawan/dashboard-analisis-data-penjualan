@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+pandas
+jinja2
+scikit-learn
+pydantic
+google-genai
+python-multipart
+pytest
+httpx

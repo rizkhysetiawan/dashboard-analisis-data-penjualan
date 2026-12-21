@@ -696,7 +696,7 @@ def ask_column_llm(payload: dict[str, Any] = Body(...)):
     context = build_column_context(data, region, active_files, mode_files)
     allowed_cols = list(COLUMN_GLOSSARY.keys())
 
-    api_key = os.getenv("GEMINI_API_KEY")
+    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     if not api_key:
         return {"mode": "fallback_tfidf", **_build_tfidf_fallback(question, region, raw_files)}
 
@@ -734,8 +734,11 @@ def ask_column_llm(payload: dict[str, Any] = Body(...)):
             "suggested_followups": parsed.suggested_followups[:3],
         }
     except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        print(f"[ask_column_llm] Gemini error: {err_msg}", flush=True)
         return {
             "mode": "fallback_tfidf",
             "warning": f"LLM gagal diakses ({type(exc).__name__}), memakai fallback lokal.",
+            "error_detail": str(exc)[:200],
             **_build_tfidf_fallback(question, region, raw_files),
         }
